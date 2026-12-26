@@ -1,0 +1,3 @@
+Windows.ps1 -text
+Mac.sh -text
+*.md text eol=lf

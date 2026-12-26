@@ -1,0 +1,62 @@
+name: Check public downloads
+on:
+  push:
+    tags: ['V0']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - name: Verify the public download and preview a disposable installation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'Safe Code Test'
+          $vm = Join-Path $root 'SafeCode-Ubuntu'
+          New-Item -ItemType Directory -Path $vm | Out-Null
+          $vmx = Join-Path $vm 'SafeCode-Ubuntu.vmx'
+          Set-Content -LiteralPath $vmx -Value 'displayName = "SafeCode-Ubuntu (test)"' -Encoding ASCII
+          Set-Content -LiteralPath "$vm\system.vmdk" -Value 'test'
+          @{ vmxPath=$vmx; safeCodeExe="$env:LOCALAPPDATA\Programs\Safe Code\SafeCode.exe" } | ConvertTo-Json | Set-Content "$root\SafeCode-Launcher.json" -Encoding UTF8
+          $output = @(
+            & {$f="$env:TEMP\$([guid]::NewGuid()).ps1";try {Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/jowilksasella/safecode-uninstall/V0/Windows.ps1' -OutFile $f -ErrorAction Stop;if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($f))).Replace('-','') -eq '7f0742cdcc5e0a7b78f2acd498a446f7072128ceababaef504689fc40c38e881') {powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $f -Preview -InstallDir $root} else {throw 'Hash mismatch'}} finally {[IO.File]::Delete($f)} }
+          )
+          if ($LASTEXITCODE -ne 0 -or $output -notcontains "$vm" -or !(Test-Path -LiteralPath $vmx)) { throw "Preview failed" }
+          Write-Host 'Verified the Windows download, checksum and preview.'
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 6
+    steps:
+      - name: Run the public command in zsh on test files with a simulated stopped VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$(cd "$RUNNER_TEMP" && pwd -P)/test-home"
+          base="$HOME/SafeCode-VM"
+          disk="$base/lima-home/safecode-ubuntu"
+          mkdir -p "$disk" "$base/lima/bin" "$base/Shared" "$HOME/Desktop"
+          printf '%s\n' 'vmType: vz' > "$disk/lima.yaml"
+          printf test > "$disk/diffdisk"
+          printf 'my project' > "$base/Shared/project.txt"
+          printf untouched > "$base/unrelated"
+          printf '%s\n' '#!/bin/sh' 'test "$1" = list || exit 2' 'echo safecode-ubuntu=Stopped' > "$base/lima/bin/limactl"
+          chmod 700 "$base/lima/bin/limactl"
+          python3 - <<'PY'
+          import os,json,pathlib
+          home=pathlib.Path(os.environ["HOME"])
+          b=home / 'SafeCode-VM'
+          (b/'launcher-config.json').write_text(json.dumps(dict(limaHome=str(b/'lima-home'),limactlPath=str(b/'lima/bin/limactl'),instanceName="safecode-ubuntu",safeCodeApp=str(home/'Applications/Safe Code.app'))))
+          PY
+          cat > "$RUNNER_TEMP/command.zsh" <<'ZSH'
+          (f=$(mktemp) || exit 1; trap 'rm -f "$f"' EXIT; curl -qfsS 'https://raw.githubusercontent.com/jowilksasella/safecode-uninstall/V0/Mac.sh' -o "$f" && printf '%s  %s\n' 'd386704c79d58fd2ca9580e013811b49944107a6ba13149d939e47b2c7af4c91' "$f" | shasum -a 256 -c - && /bin/bash "$f")
+          ZSH
+          /bin/zsh -f "$RUNNER_TEMP/command.zsh" <<< 'YES'
+          test -f "$HOME"/Desktop/SafeCode-Backup-Mac-*/DONE.txt
+          test "$(cat "$HOME"/Desktop/SafeCode-Backup-Mac-*/Shared/project.txt)" = 'my project'
+          test "$(cat "$HOME"/Desktop/SafeCode-Backup-Mac-*/Recovery/Install/lima-home/safecode-ubuntu/diffdisk)" = test
+          test "$(cat "$base/unrelated")" = untouched
+          test ! -e "$disk"
